@@ -2,6 +2,8 @@ package com.jeongbiseo.domain.estimate.service;
 
 import java.util.List;
 
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -13,6 +15,7 @@ import com.jeongbiseo.domain.recommendation.service.RecommendationQueryService.A
 import com.jeongbiseo.domain.recommendation.service.RecommendationService;
 import com.jeongbiseo.global.apiPayload.code.EstimatedAmountErrorCode;
 import com.jeongbiseo.global.apiPayload.exception.CustomException;
+import com.jeongbiseo.global.config.CacheConfig;
 
 /**
  * 예상 총액 조회 유즈케이스를 조립하는 애플리케이션 서비스임. 회원 프로필·기수령·기준일 산정은 RecommendationQueryService의 컨텍스트를
@@ -30,14 +33,17 @@ public class EstimatedAmountService {
 
 	private final RecommendationService recommendationService;
 
+	private final CacheManager cacheManager;
+
 	// EstimatedTotalCalculator는 상태 없는 순수 도메인 계산기라 스프링 빈으로 등록하지 않고 여기서 직접 만듦
 	// (RecommendationPolicy와 같은 관용).
 	private final EstimatedTotalCalculator calculator = new EstimatedTotalCalculator();
 
 	public EstimatedAmountService(RecommendationQueryService recommendationQueryService,
-			RecommendationService recommendationService) {
+			RecommendationService recommendationService, CacheManager cacheManager) {
 		this.recommendationQueryService = recommendationQueryService;
 		this.recommendationService = recommendationService;
+		this.cacheManager = cacheManager;
 	}
 
 	/**
@@ -46,13 +52,27 @@ public class EstimatedAmountService {
 	 * @param memberId 조회 대상 회원
 	 * @return 일시금·월 지급·별도 혜택 분류와 두 총액
 	 */
+	// 카드·내역 두 엔드포인트가 같은 회원의 이 메서드를 각각 호출해 후보 계산(select)이 중복되므로 짧은 TTL 캐시로 1회로
+	// 합침(OPS-W001).
+	// ponytail: 선언적 @Cacheable 대신 명시적 get·put으로 캐시함 — 캐시 히트·미스 흐름을 코드에 그대로 드러내 유지보수를
+	// 투명하게 함. 로컬 측정 범위라 캐시 키를 memberId로 둠. 운영 배포 시 온보딩·기수령 변경 즉시 반영을 위해
+	// (프로필·기수령·asOf) 값 기반 키로 승격함.
 	@Transactional(readOnly = true)
 	public EstimatedTotalResult getEstimatedTotal(Long memberId) {
+		Cache cache = this.cacheManager.getCache(CacheConfig.ESTIMATED_TOTAL_CACHE);
+		Cache.ValueWrapper cached = (cache == null) ? null : cache.get(memberId);
+		if (cached != null) {
+			return (EstimatedTotalResult) cached.get();
+		}
 		try {
 			ApplicantContext ctx = recommendationQueryService.resolveContext(memberId);
 			List<EstimateCandidate> candidates = recommendationService.estimateCandidates(ctx.applicant(),
 					ctx.receivedIds(), ctx.asOf(), POPULATION_LIMIT);
-			return calculator.calculate(candidates);
+			EstimatedTotalResult result = calculator.calculate(candidates);
+			if (cache != null) {
+				cache.put(memberId, result);
+			}
+			return result;
 		}
 		catch (CustomException e) {
 			throw e;

@@ -43,8 +43,12 @@ class EstimatedAmountServiceTest {
 
 	private final RecommendationService recommendationService = mock(RecommendationService.class);
 
+	// 캐시 매니저 목의 getCache는 null을 반환하므로 서비스는 캐시 없이 매번 계산함(이 단위 테스트는 위임·예외 경로만 검증).
+	private final org.springframework.cache.CacheManager cacheManager = mock(
+			org.springframework.cache.CacheManager.class);
+
 	private final EstimatedAmountService service = new EstimatedAmountService(recommendationQueryService,
-			recommendationService);
+			recommendationService, cacheManager);
 
 	@Test
 	void getEstimatedTotal_정상이면_후보를_분류한_결과를_반환한다() {
