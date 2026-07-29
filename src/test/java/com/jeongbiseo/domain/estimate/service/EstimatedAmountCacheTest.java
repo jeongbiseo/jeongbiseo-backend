@@ -3,6 +3,12 @@ package com.jeongbiseo.domain.estimate.service;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Test;
 
@@ -19,9 +25,14 @@ import com.jeongbiseo.domain.recommendation.ApplicantProfile;
 import com.jeongbiseo.domain.recommendation.service.RecommendationQueryService;
 import com.jeongbiseo.domain.recommendation.service.RecommendationQueryService.ApplicantContext;
 import com.jeongbiseo.domain.recommendation.service.RecommendationService;
+import com.jeongbiseo.global.apiPayload.code.EstimatedAmountErrorCode;
+import com.jeongbiseo.global.apiPayload.code.OnboardingErrorCode;
+import com.jeongbiseo.global.apiPayload.exception.CustomException;
 import com.jeongbiseo.global.config.CacheConfig;
 import com.jeongbiseo.infra.client.common.dto.AmountKind;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.BDDMockito.given;
@@ -94,6 +105,81 @@ class EstimatedAmountCacheTest {
 		service.getEstimatedTotal(2L);
 
 		verify(this.recommendationService, times(2)).estimateCandidates(any(), any(), any(), any());
+	}
+
+	@Test
+	void 같은컨텍스트면_회원이_달라도_결과를_공유한다() {
+		EstimatedAmountService service = serviceWith(new CaffeineCacheManager(CacheConfig.ESTIMATED_TOTAL_CACHE));
+		// 캐시 키에 회원 신원이 없다는 설계를 고정함. 후보 계산이 memberId를 받지 않고 컨텍스트 값에만 의존하므로 결과가 같음.
+		given(this.recommendationQueryService.resolveContext(1L)).willReturn(CONTEXT);
+		given(this.recommendationQueryService.resolveContext(2L)).willReturn(CONTEXT);
+
+		service.getEstimatedTotal(1L);
+		service.getEstimatedTotal(2L);
+
+		verify(this.recommendationService, times(1)).estimateCandidates(any(), any(), any(), any());
+	}
+
+	// 카드·내역이 동시에 도착하는 홈 진입을 재현함. get·계산·put으로 쪼갠 구현은 둘 다 미스로 읽어 계산이 2회 일어나므로
+	// 이 테스트가 그 회귀(캐시 스탬피드)를 막음. 로더 안에서 래치를 걸어 두 요청이 확실히 겹치게 함.
+	@Test
+	void 같은키_동시요청이면_후보계산은_한번만_실행된다() throws Exception {
+		EstimatedAmountService service = serviceWith(new CaffeineCacheManager(CacheConfig.ESTIMATED_TOTAL_CACHE));
+		CountDownLatch bothArrived = new CountDownLatch(2);
+		AtomicBoolean bothEnteredLoader = new AtomicBoolean();
+		given(this.recommendationService.estimateCandidates(any(), any(), any(), any())).willAnswer(invocation -> {
+			bothArrived.countDown();
+			// 상대 요청이 캐시를 읽을 시간을 줌. 겹치지 않으면 이 테스트가 스탬피드를 못 잡음.
+			bothEnteredLoader.set(bothArrived.await(2, TimeUnit.SECONDS));
+			return List.of(CANDIDATE);
+		});
+
+		ExecutorService pool = Executors.newFixedThreadPool(2);
+		try {
+			Future<?> first = pool.submit(() -> service.getEstimatedTotal(1L));
+			Future<?> second = pool.submit(() -> service.getEstimatedTotal(1L));
+			first.get(5, TimeUnit.SECONDS);
+			second.get(5, TimeUnit.SECONDS);
+		}
+		finally {
+			pool.shutdownNow();
+		}
+
+		// 래치가 끝내 열리지 않았다는 것은 두 번째 요청이 로더에 들어오지 않고 첫 로더의 결과에 붙었다는 뜻임(single-flight).
+		assertThat(bothEnteredLoader.get()).isFalse();
+		verify(this.recommendationService, times(1)).estimateCandidates(any(), any(), any(), any());
+	}
+
+	@Test
+	void 캐시가_없으면_캐시없이_계산해_결과를_돌려준다() {
+		CacheManager noCache = mock(CacheManager.class);
+		given(noCache.getCache(CacheConfig.ESTIMATED_TOTAL_CACHE)).willReturn(null);
+		EstimatedAmountService service = serviceWith(noCache);
+
+		// 캐시 이름이 등록되지 않았거나 오타면 getCache가 null을 줌. 그 경우에도 기능은 살아 있어야 함.
+		assertThat(service.getEstimatedTotal(1L).totalCount()).isEqualTo(1);
+		verify(this.recommendationService, times(1)).estimateCandidates(any(), any(), any(), any());
+	}
+
+	@Test
+	void 로더가_CustomException을_던지면_그대로_전파한다() {
+		EstimatedAmountService service = serviceWith(new CaffeineCacheManager(CacheConfig.ESTIMATED_TOTAL_CACHE));
+		CustomException onboardingMissing = new CustomException(OnboardingErrorCode.ONBOARDING_NOT_FOUND);
+		given(this.recommendationService.estimateCandidates(any(), any(), any(), any())).willThrow(onboardingMissing);
+
+		// 캐시 로더가 감싸는 ValueRetrievalException에 묻히면 온보딩 미완료가 500으로 둔갑함.
+		assertThatThrownBy(() -> service.getEstimatedTotal(1L)).isSameAs(onboardingMissing);
+	}
+
+	@Test
+	void 로더가_예기치_못한_오류를_던지면_서버오류로_감싼다() {
+		EstimatedAmountService service = serviceWith(new CaffeineCacheManager(CacheConfig.ESTIMATED_TOTAL_CACHE));
+		given(this.recommendationService.estimateCandidates(any(), any(), any(), any()))
+			.willThrow(new IllegalStateException("boom"));
+
+		assertThatThrownBy(() -> service.getEstimatedTotal(1L)).isInstanceOf(CustomException.class)
+			.extracting(e -> ((CustomException) e).getErrorCode())
+			.isEqualTo(EstimatedAmountErrorCode.ESTIMATED_AMOUNT_SERVER_ERROR);
 	}
 
 	@Test
