@@ -3,6 +3,7 @@ package com.jeongbiseo.domain.estimate.service;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -21,6 +22,7 @@ import com.jeongbiseo.domain.common.enums.IncomeBracket;
 import com.jeongbiseo.domain.common.enums.PaymentType;
 import com.jeongbiseo.domain.common.enums.TargetAudience;
 import com.jeongbiseo.domain.estimate.EstimateCandidate;
+import com.jeongbiseo.domain.estimate.EstimatedTotalResult;
 import com.jeongbiseo.domain.recommendation.ApplicantProfile;
 import com.jeongbiseo.domain.recommendation.service.RecommendationQueryService;
 import com.jeongbiseo.domain.recommendation.service.RecommendationQueryService.ApplicantContext;
@@ -134,10 +136,24 @@ class EstimatedAmountCacheTest {
 			return List.of(CANDIDATE);
 		});
 
+		// 두 요청이 실제로 겹치게 시작 배리어를 둠. 없으면 첫 로더의 대기가 끝난 뒤 두 번째가 스케줄돼도 통과해 테스트가
+		// 흔들림(CodeRabbit 리뷰 반영).
+		CountDownLatch bothSubmitted = new CountDownLatch(2);
+		CountDownLatch startTogether = new CountDownLatch(1);
+		Callable<EstimatedTotalResult> request = () -> {
+			bothSubmitted.countDown();
+			if (!startTogether.await(5, TimeUnit.SECONDS)) {
+				throw new IllegalStateException("시작 배리어가 열리지 않음");
+			}
+			return service.getEstimatedTotal(1L);
+		};
+
 		ExecutorService pool = Executors.newFixedThreadPool(2);
 		try {
-			Future<?> first = pool.submit(() -> service.getEstimatedTotal(1L));
-			Future<?> second = pool.submit(() -> service.getEstimatedTotal(1L));
+			Future<?> first = pool.submit(request);
+			Future<?> second = pool.submit(request);
+			assertThat(bothSubmitted.await(5, TimeUnit.SECONDS)).isTrue();
+			startTogether.countDown();
 			first.get(5, TimeUnit.SECONDS);
 			second.get(5, TimeUnit.SECONDS);
 		}
