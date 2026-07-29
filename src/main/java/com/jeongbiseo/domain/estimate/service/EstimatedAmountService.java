@@ -55,22 +55,24 @@ public class EstimatedAmountService {
 	// 카드·내역 두 엔드포인트가 같은 회원의 이 메서드를 각각 호출해 후보 계산(select)이 중복되므로 짧은 TTL 캐시로 1회로
 	// 합침(OPS-W001).
 	// ponytail: 선언적 @Cacheable 대신 명시적 get·put으로 캐시함 — 캐시 히트·미스 흐름을 코드에 그대로 드러내 유지보수를
-	// 투명하게 함. 로컬 측정 범위라 캐시 키를 memberId로 둠. 운영 배포 시 온보딩·기수령 변경 즉시 반영을 위해
-	// (프로필·기수령·asOf) 값 기반 키로 승격함.
+	// 투명하게 함. 캐시 키는 memberId가 아니라 ApplicantContext(프로필·기수령·기준일) 자체임. 둘 다 record라
+	// equals·hashCode가 값 기반이라 별도 키 타입이 필요 없고, 온보딩·기수령을 바꾸면 키가 달라져 낡은 결과를 보지 않음.
+	// 키 재료를 얻는 resolveContext는 캐시 밖에서 매번 도는 가벼운 조회이고, 캐시가 걷어내는 것은 그 뒤의 후보
+	// 계산(estimateCandidates)임.
 	@Transactional(readOnly = true)
 	public EstimatedTotalResult getEstimatedTotal(Long memberId) {
-		Cache cache = this.cacheManager.getCache(CacheConfig.ESTIMATED_TOTAL_CACHE);
-		Cache.ValueWrapper cached = (cache == null) ? null : cache.get(memberId);
-		if (cached != null) {
-			return (EstimatedTotalResult) cached.get();
-		}
 		try {
 			ApplicantContext ctx = recommendationQueryService.resolveContext(memberId);
+			Cache cache = this.cacheManager.getCache(CacheConfig.ESTIMATED_TOTAL_CACHE);
+			Cache.ValueWrapper cached = (cache == null) ? null : cache.get(ctx);
+			if (cached != null) {
+				return (EstimatedTotalResult) cached.get();
+			}
 			List<EstimateCandidate> candidates = recommendationService.estimateCandidates(ctx.applicant(),
 					ctx.receivedIds(), ctx.asOf(), POPULATION_LIMIT);
 			EstimatedTotalResult result = calculator.calculate(candidates);
 			if (cache != null) {
-				cache.put(memberId, result);
+				cache.put(ctx, result);
 			}
 			return result;
 		}

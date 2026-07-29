@@ -10,6 +10,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -28,6 +30,7 @@ import com.jeongbiseo.domain.onboarding.entity.OnboardingProfile;
 import com.jeongbiseo.domain.onboarding.repository.OnboardingProfileRepository;
 import com.jeongbiseo.domain.subsidy.entity.SubsidyEntity;
 import com.jeongbiseo.domain.subsidy.repository.SubsidyRepository;
+import com.jeongbiseo.global.config.CacheConfig;
 import com.jeongbiseo.infra.client.common.dto.AmountKind;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -62,7 +65,21 @@ class EstimatedAmountIntegrationTest extends MySqlContainerSupport {
 	@Autowired
 	private EstimatedAmountService estimatedAmountService;
 
+	@Autowired
+	private CacheManager cacheManager;
+
 	private Long memberId;
+
+	// 예상 총액 캐시는 @Transactional 롤백 대상이 아니라 스프링 컨텍스트를 공유하는 테스트 사이에 살아남음. 게다가 캐시 키가
+	// ApplicantContext 값이라 테스트마다 회원을 새로 만들어도 프로필·기수령·기준일이 같으면 같은 키가 되어 앞 테스트 결과가
+	// 히트함(실측: 25건 캡 테스트가 앞 테스트의 6건을 받음). DB 시드를 갈아끼우는 각 테스트 앞에서 캐시를 비워 격리함.
+	@BeforeEach
+	void clearEstimateCache() {
+		Cache cache = cacheManager.getCache(CacheConfig.ESTIMATED_TOTAL_CACHE);
+		if (cache != null) {
+			cache.clear();
+		}
+	}
 
 	@BeforeEach
 	void seedApplicant() {

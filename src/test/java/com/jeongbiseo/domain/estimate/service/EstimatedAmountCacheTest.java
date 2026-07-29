@@ -42,6 +42,11 @@ class EstimatedAmountCacheTest {
 			new ApplicantProfile(27, "11620", EmploymentStatus.JOB_SEEKING, IncomeBracket.UNDER_200, 1), Set.of(),
 			LocalDate.of(2026, 7, 17));
 
+	// 온보딩을 고친 뒤의 컨텍스트임(취업 상태·소득 구간이 달라짐). 캐시 키가 값 기반이라 이 컨텍스트는 CONTEXT와 다른 키가 됨.
+	private static final ApplicantContext CHANGED_CONTEXT = new ApplicantContext(
+			new ApplicantProfile(27, "11620", EmploymentStatus.EMPLOYED, IncomeBracket.FROM_300_TO_400, 1), Set.of(),
+			LocalDate.of(2026, 7, 17));
+
 	private static final EstimateCandidate CANDIDATE = new EstimateCandidate(1L, "일시금 현금", PaymentType.CASH,
 			TargetAudience.PERSONAL, AmountKind.SINGLE, 100L, 300L, null, false);
 
@@ -81,11 +86,25 @@ class EstimatedAmountCacheTest {
 	@Test
 	void 캐시_ON이어도_다른회원은_각각_계산된다() {
 		EstimatedAmountService service = serviceWith(new CaffeineCacheManager(CacheConfig.ESTIMATED_TOTAL_CACHE));
+		// 회원마다 온보딩 컨텍스트가 다르므로 캐시 키도 갈림(기본 스텁을 회원별로 덮어씀).
+		given(this.recommendationQueryService.resolveContext(1L)).willReturn(CONTEXT);
+		given(this.recommendationQueryService.resolveContext(2L)).willReturn(CHANGED_CONTEXT);
 
 		service.getEstimatedTotal(1L);
 		service.getEstimatedTotal(2L);
 
-		// 캐시 키가 회원별로 갈리므로 서로 다른 회원은 각각 계산됨.
+		verify(this.recommendationService, times(2)).estimateCandidates(any(), any(), any(), any());
+	}
+
+	@Test
+	void 같은회원이라도_온보딩이_바뀌면_캐시를_쓰지않고_다시_계산한다() {
+		EstimatedAmountService service = serviceWith(new CaffeineCacheManager(CacheConfig.ESTIMATED_TOTAL_CACHE));
+		// 첫 조회 뒤 회원이 온보딩을 고친 상황임. 키가 memberId면 TTL(60초) 동안 낡은 총액이 나오므로 이 테스트가 그 회귀를 막음.
+		given(this.recommendationQueryService.resolveContext(1L)).willReturn(CONTEXT, CHANGED_CONTEXT);
+
+		service.getEstimatedTotal(1L);
+		service.getEstimatedTotal(1L);
+
 		verify(this.recommendationService, times(2)).estimateCandidates(any(), any(), any(), any());
 	}
 
