@@ -67,6 +67,10 @@ dependencies {
 	// Actuator (healthcheck)
 	implementation 'org.springframework.boot:spring-boot-starter-actuator'
 
+	// Cache (Spring 캐시 추상화 더하기 Caffeine) — 홈 진입 중복 계산 축소용(OPS-W001)
+	implementation 'org.springframework.boot:spring-boot-starter-cache'
+	implementation 'com.github.ben-manes.caffeine:caffeine'
+
 	// Lombok
 	annotationProcessor 'org.projectlombok:lombok'
 	compileOnly 'org.projectlombok:lombok'
